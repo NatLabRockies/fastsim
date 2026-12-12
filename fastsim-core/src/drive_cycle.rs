@@ -234,39 +234,35 @@ impl Init for Cycle {
             0.0 * uc::R
         };
         // The interpolators are queried by achieved distance once the vehicle
-        // has missed the trace, so they must hold the whole grade profile
-        // whenever grade varies. Distance repeats while the vehicle is stopped
-        // and the grid must be strictly increasing, so a repeated distance
-        // keeps the last grade and elevation recorded there.
+        // has missed the trace, so they must hold the whole profile whenever
+        // grade varies. `grade[i]` applies over `(dist[i - 1], dist[i]]`, so
+        // elevation is linear between samples and grade is an upper step. The
+        // grid must be strictly increasing, so samples that cover no distance
+        // (vehicle stopped) are skipped: the first sample at a distance is the
+        // one whose grade led up to it.
+        const MIN_STEP_METERS: f64 = 1e-6;
         let mut grid: Vec<f64> = Vec::with_capacity(self.dist.len());
         let mut grades: Vec<f64> = Vec::with_capacity(self.dist.len());
         let mut elevs: Vec<f64> = Vec::with_capacity(self.dist.len());
         for ((dist, grade), elev) in self.dist.iter().zip(&self.grade).zip(&self.elev) {
-            let (dist, grade, elev) = (
-                dist.get::<si::meter>(),
-                grade.get::<si::ratio>(),
-                elev.get::<si::meter>(),
-            );
-            match grid.last() {
-                Some(&last) if dist <= last => {
-                    *grades.last_mut().unwrap() = grade;
-                    *elevs.last_mut().unwrap() = elev;
-                }
-                _ => {
-                    grid.push(dist);
-                    grades.push(grade);
-                    elevs.push(elev);
-                }
+            let dist = dist.get::<si::meter>();
+            if grid
+                .last()
+                .is_none_or(|&last| dist > last + MIN_STEP_METERS)
+            {
+                grid.push(dist);
+                grades.push(grade.get::<si::ratio>());
+                elevs.push(elev.get::<si::meter>());
             }
         }
         if self.grade.iter().any(|&g| g != g0) && grid.len() >= 2 {
-            // `Clamp`: achieved distance can run slightly past the cycle's
-            // last point when the trace is corrected.
+            // Achieved distance can run slightly past the cycle's last point
+            // when the trace is corrected, so both continue the last grade.
             self.grade_interp = Some(
                 InterpolatorEnum::new_1d(
                     grid.clone().into(),
                     grades.into(),
-                    strategy::Linear,
+                    strategy::Step::upper(),
                     Extrapolate::Clamp,
                 )
                 .map_err(|e| Error::NinterpError(e.to_string()))?,
@@ -276,7 +272,7 @@ impl Init for Cycle {
                     grid.into(),
                     elevs.into(),
                     strategy::Linear,
-                    Extrapolate::Clamp,
+                    Extrapolate::Enable,
                 )
                 .map_err(|e| Error::NinterpError(e.to_string()))?,
             );
@@ -1042,6 +1038,47 @@ impl Cycle {
         CycleCache::new(self)
     }
 
+    /// Returns the average grade over a step that starts at `dist_start` and
+    /// covers `dist_step`, and the elevation at its end. Used once achieved
+    /// distance no longer lines up with the cycle's samples.
+    ///
+    /// The average is taken from the change in elevation, so a vehicle that is
+    /// off the trace still climbs exactly what the cycle climbs.
+    pub(crate) fn grade_and_elev_over_step(
+        &self,
+        dist_start: si::Length,
+        dist_step: si::Length,
+    ) -> anyhow::Result<(si::Ratio, si::Length)> {
+        let grade_interp = self
+            .grade_interp
+            .as_ref()
+            .with_context(|| format_dbg!("You might have somehow bypassed `init()`"))?;
+        let elev_interp = self
+            .elev_interp
+            .as_ref()
+            .with_context(|| format_dbg!("You might have somehow bypassed `init()`"))?;
+        if let InterpolatorEnum::Interp0D(_) = grade_interp {
+            return Ok((
+                grade_interp.interpolate(&[])? * uc::R,
+                elev_interp.interpolate(&[])? * uc::M,
+            ));
+        }
+        // Below this, rounding in the cumulative distance and elevation would
+        // swamp the difference between them.
+        const MIN_STEP_METERS: f64 = 1e-3;
+        let start = dist_start.get::<si::meter>();
+        let step = dist_step.get::<si::meter>();
+        let elev_end = elev_interp.interpolate(&[start + step])?;
+        let grade = if step > MIN_STEP_METERS {
+            ((elev_end - elev_interp.interpolate(&[start])?) / step)
+                .asin()
+                .tan()
+        } else {
+            grade_interp.interpolate(&[start])?
+        };
+        Ok((grade * uc::R, elev_end * uc::M))
+    }
+
     /// Returns the average grade over the given range of distances.
     /// - distance_start: the distance at start of evaluation area
     /// - delta_distance: distance traveled from distance_start
@@ -1751,27 +1788,35 @@ mod tests {
 
     #[test]
     fn test_grade_interp_follows_grade() {
-        // Grade varies and the vehicle stops at 20-30 s, so distance repeats.
-        // The interpolators must still hold the whole profile.
+        // Distances are 0, 40, 40, 40, 90, 90 m, with a 1% grade over the last
+        // 50 m. The interpolators must hold the whole profile even though
+        // distance repeats while the vehicle is stopped.
         let cyc = make_two_triangles_cycle();
         let interp = cyc.grade_interp.as_ref().unwrap();
         assert!(matches!(interp, InterpolatorEnum::Interp1D(_)));
-        let at = |d: si::Length| interp.interpolate(&[d.get::<si::meter>()]).unwrap();
-        assert_eq!(at(cyc.dist[1]), 0.0);
-        assert!((at(*cyc.dist.last().unwrap()) - 0.01).abs() < 1e-12);
-        // Past the end, clamped rather than an error.
-        assert!((at(*cyc.dist.last().unwrap() + 10.0 * uc::M) - 0.01).abs() < 1e-12);
-        let elev = cyc.elev_interp.as_ref().unwrap();
-        assert!(matches!(elev, InterpolatorEnum::Interp1D(_)));
-        let top = elev
-            .interpolate(&[cyc.dist.last().unwrap().get::<si::meter>()])
-            .unwrap();
-        assert!((top - cyc.elev.last().unwrap().get::<si::meter>()).abs() < 1e-9);
+        let grade = |d: f64| interp.interpolate(&[d]).unwrap();
+        assert_eq!(grade(20.0), 0.0);
+        assert_eq!(grade(40.0), 0.0);
+        // `grade[i]` covers the whole interval that ends at `dist[i]`
+        assert_eq!(grade(40.1), 0.01);
+        assert_eq!(grade(90.0), 0.01);
+        // past the end, the last grade continues
+        assert_eq!(grade(100.0), 0.01);
+
+        let interp = cyc.elev_interp.as_ref().unwrap();
+        assert!(matches!(interp, InterpolatorEnum::Interp1D(_)));
+        let elev = |d: f64| interp.interpolate(&[d]).unwrap();
+        let sin = 0.01_f64.atan().sin();
+        assert!((elev(40.0) - 0.0).abs() < 1e-9);
+        assert!((elev(65.0) - 25.0 * sin).abs() < 1e-9);
+        assert!((elev(100.0) - 60.0 * sin).abs() < 1e-9);
     }
 
     #[test]
-    fn test_grade_interp_keeps_last_grade_at_repeated_distance() {
-        // Stopped from 2 s to 4 s, with a different grade at each sample.
+    fn test_grade_interp_ignores_grade_while_stopped() {
+        // Stopped at 10 m from 2 s to 4 s, with a different grade at each
+        // sample. Those samples cover no distance, so the grade up to 10 m is
+        // the one recorded on the way there.
         let mut cyc = Cycle {
             name: String::from("grade changes while stopped"),
             init_elev: None,
@@ -1781,7 +1826,7 @@ mod tests {
                 .map(|v| *v * uc::MPS)
                 .collect(),
             dist: vec![],
-            grade: [0.0, 0.0, 0.01, 0.02, 0.03, 0.05]
+            grade: [0.0, 0.005, 0.01, 0.02, 0.03, 0.05]
                 .iter()
                 .map(|g| *g * uc::R)
                 .collect(),
@@ -1793,14 +1838,12 @@ mod tests {
             pwr_solar_load: Default::default(),
         };
         cyc.init().unwrap();
-        assert_eq!(cyc.dist[2], cyc.dist[4]);
-        let grade = cyc
-            .grade_interp
-            .as_ref()
-            .unwrap()
-            .interpolate(&[cyc.dist[4].get::<si::meter>()])
-            .unwrap();
-        assert!((grade - 0.03).abs() < 1e-12, "got {grade}");
+        assert_eq!(cyc.dist[1], cyc.dist[4]);
+        let interp = cyc.grade_interp.as_ref().unwrap();
+        let grade = |d: f64| interp.interpolate(&[d]).unwrap();
+        assert_eq!(grade(5.0), 0.005);
+        assert_eq!(grade(10.0), 0.005);
+        assert_eq!(grade(15.0), 0.05);
     }
 
     #[test]

@@ -510,49 +510,23 @@ impl SimDrive {
         // TODO: memo-ize this
         //     - if we get back on trace or nearly back on trace, revert to just using the index
         //     - we can also shorten the x and y values by removing stuff that's already happened
-        let interp_pt_dist: &[f64] = match self.cyc.grade_interp {
-            Some(InterpolatorEnum::Interp0D(_)) => &[],
-            // Distance is updated at the end of the step, so the position
-            // during this step is the stale (start-of-step) value.
-            Some(InterpolatorEnum::Interp1D(_)) => {
-                &[vs.dist.get_stale(|| format_dbg!())?.get::<si::meter>()]
-            }
-            _ => unreachable!(),
-        };
-        vs.grade_curr.update(
-            if *vs.cyc_met_overall.get_stale(|| format_dbg!())? {
+        let (grade, elev) = if *vs.cyc_met_overall.get_stale(|| format_dbg!())? {
+            (
                 *self
                     .cyc
                     .grade
                     .get(i)
-                    .with_context(|| format_dbg!(self.cyc.grade.len()))?
-            } else {
-                uc::R
-                    * self
-                        .cyc
-                        .grade_interp
-                        .as_ref()
-                        .with_context(|| format_dbg!("You might have somehow bypassed `init()`"))?
-                        .interpolate(interp_pt_dist)
-                        .with_context(|| format_dbg!())?
-            },
-            || format_dbg!(),
-        )?;
-        vs.elev_curr.update(
-            if *vs.cyc_met_overall.get_stale(|| format_dbg!())? {
-                *self.cyc.elev.get(i).with_context(|| format_dbg!())?
-            } else {
-                uc::M
-                    * self
-                        .cyc
-                        .elev_interp
-                        .as_ref()
-                        .with_context(|| format_dbg!("You might have somehow bypassed `init()`"))?
-                        .interpolate(interp_pt_dist)
-                        .with_context(|| format_dbg!())?
-            },
-            || format_dbg!(),
-        )?;
+                    .with_context(|| format_dbg!(self.cyc.grade.len()))?,
+                *self.cyc.elev.get(i).with_context(|| format_dbg!())?,
+            )
+        } else {
+            // Distance is updated at the end of the step, so the stale value is
+            // where this step starts.
+            self.cyc
+                .grade_and_elev_over_step(*vs.dist.get_stale(|| format_dbg!())?, speed * dt)?
+        };
+        vs.grade_curr.update(grade, || format_dbg!())?;
+        vs.elev_curr.update(elev, || format_dbg!())?;
 
         vs.air_density.update(
             if self.sim_params.f2_const_air_density {
@@ -1068,6 +1042,44 @@ mod tests {
             (grade - 0.05 * uc::R).abs() < 1e-9 * uc::R,
             "expected the 5% grade after the trace miss, got {grade:?}"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "resources")]
+    fn test_climb_matches_cycle_after_trace_miss() {
+        // Grade changes every 3 s, so many steps span a grade transition. The
+        // vehicle's own climb must still follow the cycle's elevation profile.
+        let mut cyc = trace_miss_then_grade_cycle();
+        cyc.grade = (0..cyc.time.len())
+            .map(|t| [0.0, 0.04, -0.02][(t / 3) % 3] * uc::R)
+            .collect();
+        cyc.init().unwrap();
+        let mut veh = Vehicle::from_resource("2012_Ford_Fusion.yaml", false).unwrap();
+        veh.set_save_interval(Some(1)).unwrap();
+        let sim_params = SimParams {
+            trace_miss_opts: TraceMissOptions::Allow,
+            ..Default::default()
+        };
+        let mut sd = SimDrive::new(veh, cyc, Some(sim_params));
+        sd.run().unwrap();
+
+        let hist = &sd.veh.history;
+        let mut climb = si::Length::ZERO;
+        let mut steps_off_trace = 0;
+        for i in 1..hist.dist.len() {
+            let dist = *hist.dist[i].get_fresh(String::new).unwrap();
+            let dist_prev = *hist.dist[i - 1].get_fresh(String::new).unwrap();
+            let grade = *hist.grade_curr[i].get_fresh(String::new).unwrap();
+            climb += (dist - dist_prev) * grade.atan().sin();
+            let elev = *hist.elev_curr[i].get_fresh(String::new).unwrap();
+            let met = *hist.cyc_met_overall[i].get_fresh(String::new).unwrap();
+            if !met {
+                steps_off_trace += 1;
+                let err = sd.cyc.init_elev.unwrap() + climb - elev;
+                assert!(err.abs() < 1e-6 * uc::M, "step {i}: climb off by {err:?}");
+            }
+        }
+        assert!(steps_off_trace > 80);
     }
 
     #[test]
