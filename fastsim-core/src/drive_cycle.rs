@@ -1770,6 +1770,40 @@ mod tests {
     }
 
     #[test]
+    fn test_grade_interp_keeps_last_grade_at_repeated_distance() {
+        // Stopped from 2 s to 4 s, with a different grade at each sample.
+        let mut cyc = Cycle {
+            name: String::from("grade changes while stopped"),
+            init_elev: None,
+            time: (0..6).map(|t| t as f64 * uc::S).collect(),
+            speed: [0.0, 10.0, 0.0, 0.0, 0.0, 10.0]
+                .iter()
+                .map(|v| *v * uc::MPS)
+                .collect(),
+            dist: vec![],
+            grade: [0.0, 0.0, 0.01, 0.02, 0.03, 0.05]
+                .iter()
+                .map(|g| *g * uc::R)
+                .collect(),
+            elev: vec![],
+            pwr_max_chrg: vec![],
+            grade_interp: Default::default(),
+            elev_interp: Default::default(),
+            temp_amb_air: Default::default(),
+            pwr_solar_load: Default::default(),
+        };
+        cyc.init().unwrap();
+        assert_eq!(cyc.dist[2], cyc.dist[4]);
+        let grade = cyc
+            .grade_interp
+            .as_ref()
+            .unwrap()
+            .interpolate(&[cyc.dist[4].get::<si::meter>()])
+            .unwrap();
+        assert!((grade - 0.03).abs() < 1e-12, "got {grade}");
+    }
+
+    #[test]
     fn test_constant_grade_interp_is_0d() {
         let mut cyc = make_two_triangles_cycle();
         cyc.grade = vec![0.02 * uc::R; cyc.grade.len()];
