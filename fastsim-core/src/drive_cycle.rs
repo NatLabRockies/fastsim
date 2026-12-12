@@ -233,23 +233,50 @@ impl Init for Cycle {
         } else {
             0.0 * uc::R
         };
-        if self.grade.iter().all(|&g| g != g0) {
+        // The interpolators are queried by achieved distance once the vehicle
+        // has missed the trace, so they must hold the whole grade profile
+        // whenever grade varies. Distance repeats while the vehicle is stopped
+        // and the grid must be strictly increasing, so a repeated distance
+        // keeps the last grade and elevation recorded there.
+        let mut grid: Vec<f64> = Vec::with_capacity(self.dist.len());
+        let mut grades: Vec<f64> = Vec::with_capacity(self.dist.len());
+        let mut elevs: Vec<f64> = Vec::with_capacity(self.dist.len());
+        for ((dist, grade), elev) in self.dist.iter().zip(&self.grade).zip(&self.elev) {
+            let (dist, grade, elev) = (
+                dist.get::<si::meter>(),
+                grade.get::<si::ratio>(),
+                elev.get::<si::meter>(),
+            );
+            match grid.last() {
+                Some(&last) if dist <= last => {
+                    *grades.last_mut().unwrap() = grade;
+                    *elevs.last_mut().unwrap() = elev;
+                }
+                _ => {
+                    grid.push(dist);
+                    grades.push(grade);
+                    elevs.push(elev);
+                }
+            }
+        }
+        if self.grade.iter().any(|&g| g != g0) && grid.len() >= 2 {
+            // `Clamp`: achieved distance can run slightly past the cycle's
+            // last point when the trace is corrected.
             self.grade_interp = Some(
                 InterpolatorEnum::new_1d(
-                    self.dist.iter().map(|x| x.get::<si::meter>()).collect(),
-                    self.grade.iter().map(|y| y.get::<si::ratio>()).collect(),
+                    grid.clone().into(),
+                    grades.into(),
                     strategy::Linear,
-                    Extrapolate::Error,
+                    Extrapolate::Clamp,
                 )
                 .map_err(|e| Error::NinterpError(e.to_string()))?,
             );
-
             self.elev_interp = Some(
                 InterpolatorEnum::new_1d(
-                    self.dist.iter().map(|x| x.get::<si::meter>()).collect(),
-                    self.elev.iter().map(|y| y.get::<si::meter>()).collect(),
+                    grid.into(),
+                    elevs.into(),
                     strategy::Linear,
-                    Extrapolate::Error,
+                    Extrapolate::Clamp,
                 )
                 .map_err(|e| Error::NinterpError(e.to_string()))?,
             );
@@ -1720,6 +1747,37 @@ mod tests {
                 .map(|x| *x * uc::M)
                 .collect::<Vec<si::Length>>()
         );
+    }
+
+    #[test]
+    fn test_grade_interp_follows_grade() {
+        // Grade varies and the vehicle stops at 20-30 s, so distance repeats.
+        // The interpolators must still hold the whole profile.
+        let cyc = make_two_triangles_cycle();
+        let interp = cyc.grade_interp.as_ref().unwrap();
+        assert!(matches!(interp, InterpolatorEnum::Interp1D(_)));
+        let at = |d: si::Length| interp.interpolate(&[d.get::<si::meter>()]).unwrap();
+        assert_eq!(at(cyc.dist[1]), 0.0);
+        assert!((at(*cyc.dist.last().unwrap()) - 0.01).abs() < 1e-12);
+        // Past the end, clamped rather than an error.
+        assert!((at(*cyc.dist.last().unwrap() + 10.0 * uc::M) - 0.01).abs() < 1e-12);
+        let elev = cyc.elev_interp.as_ref().unwrap();
+        assert!(matches!(elev, InterpolatorEnum::Interp1D(_)));
+        let top = elev
+            .interpolate(&[cyc.dist.last().unwrap().get::<si::meter>()])
+            .unwrap();
+        assert!((top - cyc.elev.last().unwrap().get::<si::meter>()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_constant_grade_interp_is_0d() {
+        let mut cyc = make_two_triangles_cycle();
+        cyc.grade = vec![0.02 * uc::R; cyc.grade.len()];
+        cyc.init().unwrap();
+        assert!(matches!(
+            cyc.grade_interp.as_ref().unwrap(),
+            InterpolatorEnum::Interp0D(_)
+        ));
     }
 
     #[test]
